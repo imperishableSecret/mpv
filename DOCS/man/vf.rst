@@ -719,6 +719,54 @@ Available mpv-only filters are:
         1-9
             Apply high quality VDPAU scaling (needs capable hardware).
 
+``nvvfx``
+    Experimental NVIDIA Video Super Resolution for Linux. Requires an mpv
+    build with ``-Dnvvfx=enabled``, NVIDIA's Video Effects SDK 1.3.x runtime
+    with the VideoSuperRes feature on the library search path, and a CUDA
+    hardware decoder or Vulkan Video on an NVIDIA GPU. With ``--hwdec=nvdec``,
+    the filter converts NV12 to RGB, runs the effect, and converts back
+    to CUDA NV12. With ``--hwdec=vulkan``, the filter uses a Vulkan compute
+    shader and images shared with CUDA. Output is a Vulkan RGB frame.
+    The Vulkan path requires a Vulkan build and renderer.
+
+    Input must be progressive and even-sized. Both paths accept NV12 SDR
+    with a BT.601 or BT.709 matrix and left or center chroma siting. Vulkan
+    also accepts P010, top-left chroma siting and optional HDR. Unsupported
+    frames and output sizes above 3840x2160 (or 2160x3840 in portrait)
+    pass through unchanged. Dolby Vision, enhancement layers and dynamic
+    HDR metadata also cause bypass. An SDK failure disables processing
+    for the current filter instance and logs an error.
+
+    To compare against the input without reloading the model, label the
+    filter with ``--vf=@vsr:nvvfx`` and use ``vf-command vsr bypass toggle``.
+    The command also accepts ``yes`` and ``no``. It takes effect on subsequent
+    frames. Bypass retains GPU allocations. Use ``vf toggle @vsr`` instead
+    to release them.
+
+    ``scale=<1-4>``
+        Integer multiplier for both dimensions (default: 2).
+    ``quality=<bicubic|low|medium|high|ultra>``
+        Select the model quality (default: high). Bicubic provides a
+        non-AI baseline.
+    ``strength=<0.0-1.0>``
+        Enhancement strength (default: 1.0).
+    ``hdr=<yes|no>``
+        Allow experimental VSR on Vulkan P010 with BT.2020 non-constant
+        luminance and PQ or HLG transfer (default: no). This keeps the
+        transfer function and uses packed 10-bit RGB for inference.
+        Check gradients and highlights against the source.
+    ``benchmark=<yes|no>``
+        Wait for the Vulkan output copy to finish before reporting filter
+        time (default: no). The NVDEC path always waits for completion.
+
+    .. admonition:: Example
+
+        ``mpv --vo=gpu-next --gpu-api=vulkan --hwdec=nvdec --vf=nvvfx=scale=2:quality=ultra video.mp4``
+
+        Add ``--msg-level=nvvfx=trace`` to see per-frame timings. Vulkan
+        reports submission time unless ``benchmark=yes`` is set.
+        The first frame includes loading the effect.
+
 ``d3d11vpp``
     Direct3D 11 video post-processing. Requires a D3D11 context and works best
     with hardware decoding. Software frames are automatically uploaded to hardware

@@ -1411,6 +1411,19 @@ if features['cuda-hwaccel']
     sources += files('video/out/hwdec/hwdec_cuda.c')
 endif
 
+nvvfx = get_option('nvvfx').require(
+    host_machine.system() == 'linux' and features['cuda-hwaccel'] and features['libdl'],
+    error_message: 'nvvfx requires Linux, cuda-hwaccel and libdl',
+)
+features += {'nvvfx': nvvfx.allowed()}
+if features['nvvfx']
+    sources += files('video/filter/vf_nvvfx.c',
+                     'video/filter/vf_nvvfx_format.c')
+    if features['vulkan']
+        sources += files('video/filter/vf_nvvfx_vulkan.c')
+    endif
+endif
+
 cuda_interop = get_option('cuda-interop').require(
     features['cuda-hwaccel'] and (features['gl'] or features['vulkan']),
     error_message: 'cuda-hwaccel and either gl or vulkan were not found!',

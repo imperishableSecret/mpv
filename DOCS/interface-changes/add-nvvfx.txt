@@ -1,0 +1,1 @@
+add optional `nvvfx` video filter for NVIDIA Video Super Resolution on Linux
