@@ -15,73 +15,7 @@
  * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include <dlfcn.h>
-#include <stdint.h>
-
-#include "common/common.h"
-#include "common/msg.h"
-#include "filters/filter_internal.h"
-#include "filters/user_filters.h"
-#include "osdep/timer.h"
-#include "video/mp_image.h"
-#include "video/mp_image_pool.h"
-
-#define FFNV_LOG_FUNC(ctx, ...) MP_ERR((struct mp_filter *)ctx, __VA_ARGS__)
-#define FFNV_DEBUG_LOG_FUNC(ctx, ...) \
-    MP_DBG((struct mp_filter *)ctx, __VA_ARGS__)
-#include <ffnvcodec/dynlink_loader.h>
-#include <libavutil/frame.h>
-#include <libavutil/hwcontext.h>
-#include <libavutil/hwcontext_cuda.h>
-
-// Linux Video Effects SDK 1.3. Keep SDK-owned images and effects opaque.
-// The runtime is optional even on builds that enable the filter.
-struct image;
-struct effect;
-enum {
-    NVCV_RGBA = 6, NVCV_YUV420 = 10, NVCV_U8 = 1, NVCV_CUDA = 1,
-    NVCV_709 = 1, NVCV_FULL_RANGE = 4, NVCV_CHROMA_MPEG1 = 8,
-};
-
-struct api {
-    void *lib;
-    int (*NvVFX_GetVersion)(unsigned *);
-    int (*NvVFX_CreateEffect)(const char *, struct effect **);
-    void (*NvVFX_DestroyEffect)(struct effect *);
-    int (*NvVFX_SetU32)(struct effect *, const char *, unsigned);
-    int (*NvVFX_SetF32)(struct effect *, const char *, float);
-    int (*NvVFX_SetImage)(struct effect *, const char *, struct image *);
-    int (*NvVFX_SetCudaStream)(struct effect *, const char *, CUstream);
-    int (*NvVFX_Load)(struct effect *);
-    int (*NvVFX_Run)(struct effect *, int);
-    const char *(*NvCV_GetErrorStringFromCode)(int);
-    int (*NvCVImage_Create)(unsigned, unsigned, int, int, unsigned, unsigned,
-                            unsigned, struct image **);
-    void (*NvCVImage_Destroy)(struct image *);
-    int (*NvCVImage_TransferFromYUV)(const void *, int, int, const void *,
-                                     const void *, int, int, int, int, unsigned,
-                                     unsigned, struct image *, const void *,
-                                     float, CUstream, struct image *);
-    int (*NvCVImage_TransferToYUV)(const struct image *, const void *,
-                                   const void *, int, int, const void *,
-                                   const void *, int, int, int, int, unsigned,
-                                   unsigned, float, CUstream, struct image *);
-};
-
-struct opts {
-    int scale, quality;
-    float strength;
-};
-
-struct priv {
-    struct opts *opts;
-    struct api api;
-    CudaFunctions *cu;
-    AVBufferRef *pool;
-    struct effect *fx;
-    struct image *input, *output;
-    bool disabled, warned;
-};
+#include "vf_nvvfx.h"
 
 static bool load_api(struct mp_filter *f)
 {
@@ -116,6 +50,7 @@ static bool load_api(struct mp_filter *f)
     LOAD(NvVFX_Run);
     LOAD(NvCV_GetErrorStringFromCode);
     LOAD(NvCVImage_Create);
+    LOAD(NvCVImage_Init);
     LOAD(NvCVImage_Destroy);
     LOAD(NvCVImage_TransferFromYUV);
     LOAD(NvCVImage_TransferToYUV);
@@ -129,7 +64,7 @@ static bool load_api(struct mp_filter *f)
     return true;
 }
 
-static bool check_cuda(struct mp_filter *f, CUresult status)
+bool nvvfx_cuda_ok(struct mp_filter *f, CUresult status)
 {
     struct priv *p = f->priv;
     if (status == CUDA_SUCCESS)
@@ -149,43 +84,45 @@ static AVCUDADeviceContext *cuda_device(AVBufferRef *frames)
 static void release_effect(struct mp_filter *f)
 {
     struct priv *p = f->priv;
+#if HAVE_VULKAN
+    if (p->vk)
+        nvvfx_vk_destroy(f);
+#endif
     if (!p->pool)
         return;
 
     CUcontext prev;
     CUcontext ctx = cuda_device(p->pool)->cuda_ctx;
-    if (check_cuda(f, p->cu->cuCtxPushCurrent(ctx))) {
+    if (nvvfx_cuda_ok(f, p->cu->cuCtxPushCurrent(ctx))) {
         if (p->fx)
             p->api.NvVFX_DestroyEffect(p->fx);
         if (p->input)
             p->api.NvCVImage_Destroy(p->input);
         if (p->output)
             p->api.NvCVImage_Destroy(p->output);
-        check_cuda(f, p->cu->cuCtxPopCurrent(&prev));
+        nvvfx_cuda_ok(f, p->cu->cuCtxPopCurrent(&prev));
     }
     p->fx = NULL;
     p->input = p->output = NULL;
     av_buffer_unref(&p->pool);
 }
 
-#define VFX(call) do {                                                    \
-        int status = p->api.call;                                         \
-        if (status) {                                                     \
-            MP_ERR(f, "%s failed (%d): %s\n", #call, status,              \
-                   p->api.NvCV_GetErrorStringFromCode(status));           \
-            return false;                                                 \
-        }                                                                 \
-    } while (0)
+bool nvvfx_create_effect(struct mp_filter *f, CUstream stream)
+{
+    struct priv *p = f->priv;
+    VFX(NvVFX_CreateEffect("VideoSuperRes", &p->fx));
+    VFX(NvVFX_SetCudaStream(p->fx, "CudaStream", stream));
+    VFX(NvVFX_SetU32(p->fx, "QualityLevel", p->opts->quality));
+    VFX(NvVFX_SetF32(p->fx, "Strength", p->opts->strength));
+    return true;
+}
 
 static bool init_effect(struct mp_filter *f, int w, int h, CUstream stream)
 {
     struct priv *p = f->priv;
     int scale = p->opts->scale;
-
-    VFX(NvVFX_CreateEffect("VideoSuperRes", &p->fx));
-    VFX(NvVFX_SetCudaStream(p->fx, "CudaStream", stream));
-    VFX(NvVFX_SetU32(p->fx, "QualityLevel", p->opts->quality));
-    VFX(NvVFX_SetF32(p->fx, "Strength", p->opts->strength));
+    if (!nvvfx_create_effect(f, stream))
+        return false;
     VFX(NvCVImage_Create(w, h, NVCV_RGBA, NVCV_U8, 0, NVCV_CUDA, 1, &p->input));
     VFX(NvCVImage_Create(w * scale, h * scale, NVCV_RGBA, NVCV_U8, 0,
                          NVCV_CUDA, 1, &p->output));
@@ -227,16 +164,13 @@ static bool run_effect(struct mp_filter *f, struct mp_image *src,
 }
 #undef VFX
 
-static struct mp_image *upscale(struct mp_filter *f, struct mp_image *src)
+static struct mp_image *upscale_cuda(struct mp_filter *f, struct mp_image *src)
 {
     struct priv *p = f->priv;
     AVHWFramesContext *in = (void *)src->hwctx->data;
     int scale = p->opts->scale;
     int w = src->w * scale;
     int h = src->h * scale;
-
-    if (!p->api.lib && !load_api(f))
-        return NULL;
 
     if (p->pool) {
         AVHWFramesContext *out = (void *)p->pool->data;
@@ -256,23 +190,52 @@ static struct mp_image *upscale(struct mp_filter *f, struct mp_image *src)
     if (!dst)
         return NULL;
 
+    AVCUDADeviceContext *dev = cuda_device(src->hwctx);
+    CUcontext prev;
+    bool ok = nvvfx_cuda_ok(f, p->cu->cuCtxPushCurrent(dev->cuda_ctx));
+    if (ok) {
+        ok = run_effect(f, src, dst, dev->stream);
+        // Complete reads before releasing the decoder surface, even on errors.
+        ok &= nvvfx_cuda_ok(f, p->cu->cuStreamSynchronize(dev->stream));
+        ok &= nvvfx_cuda_ok(f, p->cu->cuCtxPopCurrent(&prev));
+    }
+    if (!ok)
+        mp_image_unrefp(&dst);
+    return dst;
+}
+
+static struct mp_image *upscale(struct mp_filter *f, struct mp_image *src)
+{
+    struct priv *p = f->priv;
+    int scale = p->opts->scale;
+    if (!p->api.lib && !load_api(f))
+        return NULL;
+
+    struct mp_image *dst;
+#if HAVE_VULKAN
+    if (src->imgfmt == IMGFMT_VULKAN) {
+        if (p->pool)
+            release_effect(f);
+        dst = nvvfx_vk_process(f, src);
+    } else
+#endif
+    {
+        if (p->vk)
+            release_effect(f);
+        dst = upscale_cuda(f, src);
+    }
+    if (!dst)
+        return NULL;
+
     mp_image_copy_attributes(dst, src);
+    if (dst->params.hw_subfmt == IMGFMT_RGB0) {
+        dst->params.repr = pl_color_repr_rgb;
+        dst->params.chroma_location = PL_CHROMA_CENTER;
+    }
     dst->params.crop.x0 *= scale;
     dst->params.crop.y0 *= scale;
     dst->params.crop.x1 *= scale;
     dst->params.crop.y1 *= scale;
-
-    AVCUDADeviceContext *dev = cuda_device(src->hwctx);
-    CUcontext prev;
-    bool ok = check_cuda(f, p->cu->cuCtxPushCurrent(dev->cuda_ctx));
-    if (ok) {
-        ok = run_effect(f, src, dst, dev->stream);
-        // Complete reads before releasing the decoder surface, even on errors.
-        ok &= check_cuda(f, p->cu->cuStreamSynchronize(dev->stream));
-        ok &= check_cuda(f, p->cu->cuCtxPopCurrent(&prev));
-    }
-    if (!ok)
-        mp_image_unrefp(&dst);
     return dst;
 }
 
@@ -282,9 +245,13 @@ static bool supported(struct mp_image *img, int scale)
     // Avoid scaling 4K sources to 8K or larger by accident.
     int longer = MPMAX(img->w, img->h);
     int shorter = MPMIN(img->w, img->h);
+    bool hw = img->imgfmt == IMGFMT_CUDA && img->planes[1];
+#if HAVE_VULKAN
+    hw |= img->imgfmt == IMGFMT_VULKAN;
+#endif
     return longer <= 3840 / scale && shorter <= 2160 / scale &&
-           img->imgfmt == IMGFMT_CUDA && par->hw_subfmt == IMGFMT_NV12 &&
-           img->hwctx && img->planes[0] && img->planes[1] &&
+           hw && par->hw_subfmt == IMGFMT_NV12 &&
+           img->hwctx && img->planes[0] &&
            !(img->fields & MP_IMGFIELD_INTERLACED) &&
            !(img->w % 2 || img->h % 2) &&
            !pl_color_space_is_hdr(&par->color) &&
@@ -305,7 +272,7 @@ static void process(struct mp_filter *f)
         struct mp_image *src = frame.data;
         if (!supported(src, p->opts->scale)) {
             if (!p->warned)
-                MP_WARN(f, "Bypassing VSR. Requires progressive NVDEC NV12 "
+                MP_WARN(f, "Bypassing VSR. Requires progressive NV12 "
                            "SDR (BT.601/709) and output up to 3840x2160.\n");
             release_effect(f);
             p->warned = true;
@@ -314,7 +281,8 @@ static void process(struct mp_filter *f)
             int64_t start = mp_time_ns();
             struct mp_image *dst = upscale(f, src);
             if (dst) {
-                MP_TRACE(f, "VSR time %.3f ms\n",
+                MP_TRACE(f, "VSR %s %.3f ms\n",
+                         p->vk && !p->opts->benchmark ? "submit" : "time",
                          MP_TIME_NS_TO_MS(mp_time_ns() - start));
                 mp_image_unrefp(&src);
                 frame.data = dst;
@@ -362,7 +330,7 @@ static struct mp_filter *create(struct mp_filter *parent, void *options)
 const struct mp_user_filter_entry vf_nvvfx = {
     .desc = {
         .name = "nvvfx",
-        .description = "NVIDIA Video Super Resolution on CUDA frames",
+        .description = "NVIDIA Video Super Resolution on CUDA or Vulkan frames",
         .priv_size = sizeof(struct opts),
         .priv_defaults = &(const struct opts){
             .scale = 2, .quality = 3, .strength = 1,
@@ -372,6 +340,7 @@ const struct mp_user_filter_entry vf_nvvfx = {
             {"quality", OPT_CHOICE(quality, {"bicubic", 0}, {"low", 1},
                                    {"medium", 2}, {"high", 3}, {"ultra", 4})},
             {"strength", OPT_FLOAT(strength), M_RANGE(0, 1)},
+            {"benchmark", OPT_BOOL(benchmark)},
             {0}
         },
     },

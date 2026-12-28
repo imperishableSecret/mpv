@@ -723,9 +723,11 @@ Available mpv-only filters are:
     Experimental NVIDIA Video Super Resolution for Linux. Requires an mpv
     build with ``-Dnvvfx=enabled``, NVIDIA's Video Effects SDK 1.3.x runtime
     with the VideoSuperRes feature on the library search path, and a CUDA
-    hardware decoder (``--hwdec=nvdec``). The filter converts NV12 to RGB,
-    runs the effect, and converts back to NV12 on the GPU. The output is
-    still a CUDA hardware frame.
+    hardware decoder or Vulkan Video on an NVIDIA GPU. With ``--hwdec=nvdec``,
+    the filter converts NV12 to RGB, runs the effect, and converts back
+    to CUDA NV12. With ``--hwdec=vulkan``, the filter uses a Vulkan compute
+    shader and images shared with CUDA. Output is a Vulkan RGB frame.
+    The Vulkan path requires a Vulkan build and renderer.
 
     Input must be progressive, even-sized, 8-bit SDR with a BT.601 or BT.709
     matrix and left or center chroma siting. Other frames, including software
@@ -740,12 +742,16 @@ Available mpv-only filters are:
         non-AI baseline.
     ``strength=<0.0-1.0>``
         Enhancement strength (default: 1.0).
+    ``benchmark=<yes|no>``
+        Wait for CUDA completion on the Vulkan path to measure filter time
+        (default: no). The NVDEC path always waits for completion.
 
     .. admonition:: Example
 
         ``mpv --vo=gpu-next --gpu-api=vulkan --hwdec=nvdec --vf=nvvfx=scale=2:quality=ultra video.mp4``
 
-        Add ``--msg-level=nvvfx=trace`` to see per-frame filter timings.
+        Add ``--msg-level=nvvfx=trace`` to see per-frame timings. Vulkan
+        reports submission time unless ``benchmark=yes`` is set.
         The first frame includes loading the effect.
 
 ``d3d11vpp``

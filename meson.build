@@ -1418,6 +1418,9 @@ nvvfx = get_option('nvvfx').require(
 features += {'nvvfx': nvvfx.allowed()}
 if features['nvvfx']
     sources += files('video/filter/vf_nvvfx.c')
+    if features['vulkan']
+        sources += files('video/filter/vf_nvvfx_vulkan.c')
+    endif
 endif
 
 cuda_interop = get_option('cuda-interop').require(
