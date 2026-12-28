@@ -719,6 +719,35 @@ Available mpv-only filters are:
         1-9
             Apply high quality VDPAU scaling (needs capable hardware).
 
+``nvvfx``
+    Experimental NVIDIA Video Super Resolution for Linux. Requires an mpv
+    build with ``-Dnvvfx=enabled``, NVIDIA's Video Effects SDK 1.3.x runtime
+    with the VideoSuperRes feature on the library search path, and a CUDA
+    hardware decoder (``--hwdec=nvdec``). The filter converts NV12 to RGB,
+    runs the effect, and converts back to NV12 on the GPU. The output is
+    still a CUDA hardware frame.
+
+    Input must be progressive, even-sized, 8-bit SDR with a BT.601 or BT.709
+    matrix and left or center chroma siting. Other frames, including software
+    frames, HDR, and frames that would exceed 3840x2160 (or 2160x3840 in
+    portrait), pass through unchanged. An SDK failure disables processing
+    for the current filter instance and logs an error.
+
+    ``scale=<1-4>``
+        Integer multiplier for both dimensions (default: 2).
+    ``quality=<bicubic|low|medium|high|ultra>``
+        Select the model quality (default: high). Bicubic provides a
+        non-AI baseline.
+    ``strength=<0.0-1.0>``
+        Enhancement strength (default: 1.0).
+
+    .. admonition:: Example
+
+        ``mpv --vo=gpu-next --gpu-api=vulkan --hwdec=nvdec --vf=nvvfx=scale=2:quality=ultra video.mp4``
+
+        Add ``--msg-level=nvvfx=trace`` to see per-frame filter timings.
+        The first frame includes loading the effect.
+
 ``d3d11vpp``
     Direct3D 11 video post-processing. Requires a D3D11 context and works best
     with hardware decoding. Software frames are automatically uploaded to hardware
